@@ -16,19 +16,31 @@
 段用三元组 ``(start, end, value)`` 表示，end 为开区间末端，长度 = end - start。
 长度 > 长度上限 max_float 的段称为“超限段”。
 
+样片定位
+========
+``find_sample`` 在试织稿上按一块 0/1（``?`` 通配）样片找候选左上角。
+除固定列号外，样片每格基础值只取决于“行号 mod 纹样高”与列偏移：先算
+纹样周期内可匹配的**行相位**，不含改格的相位按等差数列整段计数；只有样片
+经线区间内的改格会使若干短区间内的起点失配，那些区间才逐起点核对。
+
 性能
 ====
 周期一维序列的同值段边界用“周期内变更点二分 + 跨周期 ±m 回绕”求解，
 单次边界查询 O(log m)；窗口查询只扫描窗口内（≤ 30 格）涉及的编辑点与
 基础区间，再把命中段扩展到布边截断后的整段，复杂度与布幅长度无关，
 故 100000 × 100000（10^10 格）的布面也不全量物化、不整线枚举。
+样片查找同理：只扫纹样周期与稀疏改格，不逐纬试配、不展开整幅布。
 """
 
+import heapq
 from bisect import bisect_left, bisect_right
 
 MAX_SIDE = 100_000          # 布幅每边最多十万格
 MAX_PATTERN_SIDE = 1_000    # 录入纹样本身的尺寸上限
 MAX_VIEW = 30               # 网页窗口单边最多 30 格
+MAX_SAMPLE_ROWS = 12        # 样片最多 12 纬（行）
+MAX_SAMPLE_COLS = 6         # 样片最多 6 经（列）
+MAX_SEARCH_LIMIT = 200      # 单次最多返回的候选数上限
 
 
 class FabricError(ValueError):
@@ -385,8 +397,196 @@ class Fabric:
         return left, x + 1, v
 
     # ------------------------------------------------------------------ #
-    # 改动操作：翻转 / 撤销单格
+    # 样片定位：在试织稿上找回刚织过的一段
     # ------------------------------------------------------------------ #
+    def parse_sample(self, sample):
+        """校验样片：1..12 纬（行）× 1..6 经（列），值只能是 0、1 或 '?'。"""
+        if not isinstance(sample, list) or not sample:
+            raise FabricError("样片必须是非空二维数组")
+        clean = []
+        width = None
+        for row in sample:
+            if not isinstance(row, list) or not row:
+                raise FabricError("样片每一行都必须是非空数组")
+            if width is None:
+                width = len(row)
+            elif len(row) != width:
+                raise FabricError("样片各行长度必须一致")
+            line = []
+            for v in row:
+                if v is True or v is False:
+                    v = int(v)
+                elif v == "?":
+                    v = None
+                elif isinstance(v, int) and v in (0, 1):
+                    pass
+                else:
+                    raise FabricError("样片格值只能是 0、1 或 ?")
+                line.append(v)
+            clean.append(line)
+        if len(clean) > MAX_SAMPLE_ROWS or width > MAX_SAMPLE_COLS:
+            raise FabricError(
+                f"样片最多 {MAX_SAMPLE_ROWS} 纬 × {MAX_SAMPLE_COLS} 经，"
+                f"当前为 {len(clean)}×{width}"
+            )
+        return clean
+
+    def matches_sample_at(self, r0, c0, sample):
+        """样片左上角放在 (r0, c0) 时，是否整块落在布内且可辨格全匹配。"""
+        sample = self.parse_sample(sample)
+        if not self.sample_fits(r0, c0, sample):
+            return False
+        return self.sample_matches(r0, c0, sample)
+
+    def sample_fits(self, r0, c0, sample):
+        """样片整块是否落在布内（样片须整块落在布内）。"""
+        sh, sw = len(sample), len(sample[0])
+        return 0 <= r0 and 0 <= c0 and r0 + sh <= self.height \
+            and c0 + sw <= self.width
+
+    def sample_matches(self, r0, c0, sample):
+        """只比较可辨格（'?' 通配），要求样片已整块落在布内。"""
+        sh, sw = len(sample), len(sample[0])
+        for i in range(sh):
+            srow = sample[i]
+            for j in range(sw):
+                want = srow[j]
+                if want is not None and self.value_at(r0 + i, c0 + j) != want:
+                    return False
+        return True
+
+    def sample_col_values(self, r0, c0, sample):
+        """样片覆盖范围内各格的当前值，供界面在候选失配时定位差异。"""
+        sh, sw = len(sample), len(sample[0])
+        return [[self.value_at(r0 + i, c0 + j) for j in range(sw)]
+                for i in range(sh)]
+
+    def find_sample(self, sample, col, start_row, limit=20):
+        """在试织稿上查找样片候选位置。
+
+        ``col`` 是样片最左一根经线的列号，``start_row`` 是起始纬号的查找
+        范围下端（含）。返回 ``(候选总数, 纬号最小的前 ``limit`` 个候选行号)``；
+        候选列号固定为 ``col``，所以每个候选的完整位置就是 ``(row, col)``。
+
+        关键：除 ``col`` 以外，样片每一格的基础值只取决于“行号 mod 纹样高”
+        与列偏移，因此先算纹样周期内哪些行相位能匹配样片的基础纹样。只有
+        样片窗口列区间内的手动改格可能让某个起点失配，而受影响的起点集合
+        是若干长度不超过样片高的短区间，其条数与改格数成正比。区间之外按
+        相位整段计数（等差数列），区间之内逐起点核对。故 100000 纬也只需
+        扫过纹样周期与稀疏改格，不逐纬试配、也不展开整幅布。
+        """
+        sample = self.parse_sample(sample)
+        limit = self._positive_int(limit, "limit")
+        if limit > MAX_SEARCH_LIMIT:
+            raise FabricError(f"单次候选数最多 {MAX_SEARCH_LIMIT}")
+        col = int(col)
+        start_row = int(start_row)
+        sh, sw = len(sample), len(sample[0])
+        last_row = self.height - sh
+        if last_row < 0 or not 0 <= col <= self.width - sw:
+            raise FabricError("样片放不进布面，请检查列号与样片尺寸")
+        if start_row < 0 or start_row > last_row:
+            raise FabricError(
+                f"起始纬号需在 0..{last_row} 之间（样片须整块落在布内）"
+            )
+
+        # 1) 行相位：起点 r0 的第 i 行实际行号 r0+i，基础值取决于
+        #    (r0+i) mod ph；'?' 不约束。全部可辨格吻合的相位才保留。
+        base_ok = [True] * self.ph
+        for rr in range(self.ph):
+            ok = True
+            for i, srow in enumerate(sample):
+                prow = self.pattern[(rr + i) % self.ph]
+                for j, want in enumerate(srow):
+                    if want is not None and prow[(col + j) % self.pw] != want:
+                        ok = False
+                        break
+                if not ok:
+                    break
+            base_ok[rr] = ok
+
+        # 2) 样片窗口列区间内、且可能落进某个起点覆盖范围的改格。
+        #    起点 r0 覆盖行 r 当且仅当 r0 ∈ [r-sh+1, r]。
+        window_edits = {}
+        for r, cols in self.row_edits.items():
+            if start_row <= r <= last_row + sh - 1 and r < self.height:
+                hit = {c: v for c, v in cols.items() if col <= c < col + sw}
+                if hit:
+                    window_edits[r] = hit
+
+        # 3) 受改格影响的起点区间，合并为互不相交的短区间。
+        raw = [(max(start_row, r - sh + 1), min(last_row, r))
+               for r in window_edits]
+        bad = []
+        for lo, hi in sorted(raw):
+            if bad and lo <= bad[-1][1] + 1:
+                bad[-1][1] = max(bad[-1][1], hi)
+            else:
+                bad.append([lo, hi])
+        bad_lo = [lo for lo, _ in bad]
+
+        def in_bad(r0):
+            k = bisect_right(bad_lo, r0) - 1
+            return k >= 0 and bad[k][1] >= r0
+
+        def next_start(x, rr):
+            """>= x 的、同相位 rr 的起点；若落在坏区间就跳过它。"""
+            x += (rr - x) % self.ph
+            while x <= last_row:
+                k = bisect_right(bad_lo, x) - 1
+                if k >= 0 and bad[k][1] >= x:
+                    x = bad[k][1] + 1
+                    x += (rr - x) % self.ph
+                    continue
+                return x
+            return None
+
+        # 4) 坏区间内逐起点核对（区间总长与改格数成正比，与布高无关）。
+        bad_matches = []
+        bad_base_ok = 0
+        for lo, hi in bad:
+            for r0 in range(lo, hi + 1):
+                if base_ok[r0 % self.ph]:
+                    bad_base_ok += 1
+                if self.sample_matches(r0, col, sample):
+                    bad_matches.append(r0)
+
+        # 5) 计数：对每个基础相位吻合的 rr，在整个范围内按等差数列计数
+        #    （像没有改格一样），再扣除坏区间里按相位计入的起点，最后补上
+        #    坏区间内真正吻合的起点（无论基础是否吻合）。三段互不重不漏。
+        clean_phases = [rr for rr in range(self.ph) if base_ok[rr]]
+        total = 0
+        firsts = {}
+        for rr in clean_phases:
+            first = start_row + (rr - start_row) % self.ph
+            if first > last_row:
+                continue
+            total += (last_row - first) // self.ph + 1
+            # 枚举时跳过坏区间（那里按起点逐一核对，另行计入）
+            first = next_start(start_row, rr)
+            if first is not None:
+                firsts[rr] = first
+        total -= bad_base_ok
+        total += len(bad_matches)
+
+        # 6) 取纬号最小的前 limit 个：各相位的等差数列用堆归并，懒取出。
+        top = []
+        heap = [(f, rr) for rr, f in firsts.items()]
+        heapq.heapify(heap)
+        while heap and len(top) < limit:
+            r0, rr = heapq.heappop(heap)
+            top.append(r0)
+            nxt = r0 + self.ph
+            if nxt <= last_row and not in_bad(nxt):
+                heapq.heappush(heap, (nxt, rr))
+            elif nxt <= last_row:
+                nxt = next_start(nxt, rr)
+                if nxt is not None:
+                    heapq.heappush(heap, (nxt, rr))
+        top.extend(bad_matches)
+        top = sorted(set(top))[:limit]
+        return total, top
+
     def _remove_edit(self, r, c):
         del self.row_edits[r][c]
         if not self.row_edits[r]:

@@ -73,6 +73,32 @@
   .meta { font-size: 12.5px; color: #4a5568; margin-bottom: 8px; }
   #error { color: var(--accent); font-size: 13px; min-height: 18px; margin-top: 8px; }
   code { background: #edf2f7; padding: 1px 5px; border-radius: 4px; }
+  /* 样片录入表 */
+  table.sample { border-collapse: collapse; font-family: ui-monospace, monospace; margin-top: 6px; }
+  table.sample th {
+    font-weight: normal; font-size: 11px; color: #718096;
+    padding: 1px 3px; min-width: 22px; text-align: center;
+  }
+  table.sample th.rowhead { min-width: 34px; text-align: right; padding-right: 4px; }
+  table.sample td {
+    width: 24px; height: 24px; padding: 0; border: 1px solid #e2e8f0;
+    text-align: center; cursor: pointer; font-size: 11px; color: #4a5568;
+    user-select: none;
+  }
+  table.sample td.s1 { background: var(--up); color: #e2e8f0; }
+  table.sample td.s0 { background: var(--down); }
+  table.sample td.sq { background: #fefcbf; color: #975a16; font-weight: 600; }
+  .sample-tools { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 8px; }
+  .sample-tools button.small { padding: 3px 9px; font-size: 12px; }
+  .cand-list { max-height: 220px; overflow: auto; margin-top: 8px; }
+  .cand-list .cand {
+    display: flex; justify-content: space-between; align-items: center;
+    gap: 8px; padding: 4px 6px; border-bottom: 1px dashed #e2e8f0; font-size: 12.5px;
+  }
+  .cand-list .cand button { padding: 2px 8px; font-size: 12px; }
+  .cand-picked { background: #ebf8ff; }
+  #sample-warn { color: #975a16; background: #fefcbf; border: 1px solid #f6e05e;
+    border-radius: 6px; padding: 6px 8px; font-size: 12.5px; margin-top: 8px; display: none; }
 </style>
 </head>
 <body>
@@ -118,6 +144,34 @@
   <div class="meta" id="fabric-meta"></div>
 </div>
 
+<div class="card" id="sample-card" style="display:none;">
+  <strong>找纬：按样片定位刚织过的一段</strong>
+  <div class="hint">
+    用 0、1 录入观测（最多 {{ max_sample_rows }} 纬 × {{ max_sample_cols }} 经），
+    辨不清的格点成 <code>?</code>。样片必须整块落在布内，可辨格都要与当前布面
+    （含试改）相同。候选列号固定为“最左经线列号”，按样片左上角跳转。
+  </div>
+  <div class="sample-tools">
+    <span class="hint" style="margin:0;">鼠标点格循环 0 → 1 → ?；行列可用下方按钮增减</span>
+    <button class="secondary small" id="sample-add-row" type="button">+ 纬</button>
+    <button class="secondary small" id="sample-del-row" type="button">− 纬</button>
+    <button class="secondary small" id="sample-add-col" type="button">+ 经</button>
+    <button class="secondary small" id="sample-del-col" type="button">− 经</button>
+    <button class="secondary small" id="sample-clear" type="button">清空</button>
+  </div>
+  <div style="margin-top:10px;"><label id="sample-size-label">样片</label></div>
+  <div id="sample-grid-host"></div>
+  <div class="row" style="margin-top:10px;">
+    <div class="field"><label for="sample-col">样片最左经线的列号</label><input id="sample-col" type="number" min="0" value="0"></div>
+    <div class="field"><label for="sample-start">起始纬号（查找范围下端）</label><input id="sample-start" type="number" min="0" value="0"></div>
+    <div class="field"><label for="sample-limit">列出前几个</label><input id="sample-limit" type="number" min="1" max="{{ max_search_limit }}" value="20"></div>
+    <button id="sample-find" type="button">查候选</button>
+  </div>
+  <div class="hint" id="sample-summary"></div>
+  <div id="sample-warn"></div>
+  <div class="cand-list" id="sample-cands"></div>
+</div>
+
 <div class="layout" id="work" style="display:none;">
   <div class="card">
     <div id="grid-host"></div>
@@ -139,9 +193,23 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
+const MAX_SAMPLE_ROWS = {{ max_sample_rows }};
+const MAX_SAMPLE_COLS = {{ max_sample_cols }};
+const MAX_SEARCH_LIMIT = {{ max_search_limit }};
 let fabric = null;
 let view = { r0: 0, c0: 0 };
 let logs = [];
+
+// 样片状态：cells[i][j] ∈ {0, 1, null}，null 表示“?”（辨不清，不约束）
+let sampleGrid = {
+  rows: 4,
+  cols: 4,
+  cells: Array.from({ length: 4 }, () => Array(4).fill(null)),
+};
+let sampleSearched = false;   // 是否已查过候选（翻格/撤改后据此自动重查）
+let pickedCandidate = null;   // {row, col} 已点选的候选
+let lastCandidates = [];
+let searchSeq = 0;            // 查找请求版本号，丢弃过期响应
 
 function showError(msg) { $("error").textContent = msg || ""; }
 
@@ -183,9 +251,18 @@ $("setup-form").addEventListener("submit", async (ev) => {
     fabric = data.fabric;
     logs = [];
     view = { r0: 0, c0: 0 };
+    searchSeq++;
+    sampleSearched = false;
+    pickedCandidate = null;
+    lastCandidates = [];
     $("r0").value = 0; $("c0").value = 0;
+    $("sample-col").value = 0;
+    $("sample-start").value = 0;
     $("nav-card").style.display = "";
+    $("sample-card").style.display = "";
     $("work").style.display = "";
+    renderSampleGrid();
+    renderCandidates();
     await refresh();
   } catch (err) {
     showError(err.message);
@@ -311,10 +388,216 @@ $("grid-host").addEventListener("click", async (ev) => {
     });
     pushLog(data.action, data.row_diff, data.col_diff);
     await refresh();
+    await afterFabricChange();
   } catch (err) {
     showError(err.message);
   }
 });
+
+// --------------------------------------------------------------------- //
+// 样片录入与候选查找
+// --------------------------------------------------------------------- //
+function clampSampleSize() {
+  let rows = Math.max(1, Math.min(MAX_SAMPLE_ROWS, sampleGrid.rows));
+  let cols = Math.max(1, Math.min(MAX_SAMPLE_COLS, sampleGrid.cols));
+  const next = Array.from({ length: rows }, (_, i) =>
+    Array.from({ length: cols }, (_, j) =>
+      (sampleGrid.cells[i] && sampleGrid.cells[i][j] !== undefined)
+        ? sampleGrid.cells[i][j] : null));
+  sampleGrid = { rows, cols, cells: next };
+}
+
+function renderSampleGrid() {
+  clampSampleSize();
+  const { rows, cols, cells } = sampleGrid;
+  $("sample-size-label").textContent =
+    `样片：${rows} 纬 × ${cols} 经（最多 ${MAX_SAMPLE_ROWS} × ${MAX_SAMPLE_COLS}，可增减）`;
+  let html = '<table class="sample"><thead><tr><th class="rowhead">纬 \\ 经</th>';
+  for (let j = 0; j < cols; j++) html += `<th>+${j}</th>`;
+  html += "</tr></thead><tbody>";
+  for (let i = 0; i < rows; i++) {
+    html += `<tr><th class="rowhead">+${i}</th>`;
+    for (let j = 0; j < cols; j++) {
+      const v = cells[i][j];
+      const cls = v === 1 ? "s1" : v === 0 ? "s0" : "sq";
+      const txt = v === null ? "?" : v;
+      html += `<td class="${cls}" data-i="${i}" data-j="${j}" title="样片第 ${i} 纬、第 ${j} 经">${txt}</td>`;
+    }
+    html += "</tr>";
+  }
+  html += "</tbody></table>";
+  $("sample-grid-host").innerHTML = html;
+}
+
+function samplePayload() {
+  return sampleGrid.cells.map(row => row.map(v => (v === null ? "?" : v)));
+}
+
+function hasSampleObservation() {
+  // 全部是“?”时视为未录入（不能拿空白样片去匹配整块布）
+  return sampleGrid.cells.some(row => row.some(v => v !== null));
+}
+
+$("sample-grid-host").addEventListener("click", (ev) => {
+  const td = ev.target.closest("td");
+  if (!td) return;
+  const i = Number(td.dataset.i), j = Number(td.dataset.j);
+  const cur = sampleGrid.cells[i][j];
+  sampleGrid.cells[i][j] = cur === null ? 0 : cur === 0 ? 1 : null;
+  renderSampleGrid();
+  syncSampleAfterEdit();
+});
+
+// 样片格值变了：已查过候选就重查；若整片都是“?”，清空结果并提示
+function syncSampleAfterEdit() {
+  if (!sampleSearched) return;
+  if (hasSampleObservation()) {
+    findSample();
+  } else {
+    searchSeq++;  // 作废尚未返回的查找
+    sampleSearched = false;
+    lastCandidates = [];
+    renderCandidates();
+    $("sample-summary").textContent = "样片已清空，请至少录入一个 0 或 1";
+  }
+}
+
+function resizeSample(dr, dc) {
+  sampleGrid.rows += dr;
+  sampleGrid.cols += dc;
+  clampSampleSize();
+  renderSampleGrid();
+  if (sampleSearched) findSample();  // 样片变了，候选也要跟着变
+}
+$("sample-add-row").addEventListener("click", () => resizeSample(1, 0));
+$("sample-del-row").addEventListener("click", () => resizeSample(-1, 0));
+$("sample-add-col").addEventListener("click", () => resizeSample(0, 1));
+$("sample-del-col").addEventListener("click", () => resizeSample(0, -1));
+$("sample-clear").addEventListener("click", () => {
+  sampleGrid.cells = sampleGrid.cells.map(row => row.map(() => null));
+  renderSampleGrid();
+  searchSeq++;
+  sampleSearched = false;
+  lastCandidates = [];
+  pickedCandidate = null;
+  renderCandidates();
+});
+
+function renderCandidates() {
+  if (!sampleSearched) {
+    $("sample-cands").innerHTML = "";
+    $("sample-summary").textContent = "";
+    $("sample-warn").style.display = "none";
+    return;
+  }
+  const total = lastCandidates.total;
+  const col = lastCandidates.col;
+  const items = lastCandidates.rows;
+  $("sample-summary").innerHTML =
+    `候选总数 <code>${total}</code> 个` +
+    (items.length < total ? `，列出纬号最小的 ${items.length} 个` : "") +
+    `（列号 ${col}）`;
+  if (!items.length) {
+    $("sample-cands").innerHTML = '<div style="color:#a0aec0;font-size:12.5px;">没有候选：样片可能放不进布内，或与当前布面不符</div>';
+    return;
+  }
+  $("sample-cands").innerHTML = items.map(row => {
+    const chosen = pickedCandidate && pickedCandidate.row === row && pickedCandidate.col === col;
+    return `<div class="cand${chosen ? " cand-picked" : ""}">` +
+      `<span>左上角 <code>(${row}, ${col})</code></span>` +
+      `<button type="button" data-row="${row}" data-col="${col}">跳到样片左上角</button>` +
+      `</div>`;
+  }).join("");
+}
+
+$("sample-cands").addEventListener("click", (ev) => {
+  const btn = ev.target.closest("button[data-row]");
+  if (!btn) return;
+  const row = Number(btn.dataset.row), col = Number(btn.dataset.col);
+  pickedCandidate = { row, col };
+  goToCorner(row, col);
+  renderCandidates();
+});
+
+async function goToCorner(row, col) {
+  // 跳到样片左上角：让该位置成为窗口左上角（窗口不超过 30 格）
+  view.r0 = Math.max(0, row);
+  view.c0 = Math.max(0, col);
+  await refresh();
+}
+
+async function findSample() {
+  showError("");
+  if (!hasSampleObservation()) {
+    showError("样片至少要有一个 0 或 1 的可辨格");
+    return;
+  }
+  const seq = ++searchSeq;
+  try {
+    const data = await api("/api/sample/find", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sample: samplePayload(),
+        col: Math.max(0, Number($("sample-col").value) || 0),
+        start_row: Math.max(0, Number($("sample-start").value) || 0),
+        limit: Math.max(1, Math.min(MAX_SEARCH_LIMIT,
+          Number($("sample-limit").value) || 20)),
+      }),
+    });
+    if (seq !== searchSeq) return;  // 已有更新的查找，丢弃这次过期结果
+    sampleSearched = true;
+    lastCandidates = {
+      total: data.total,
+      col: data.col,
+      rows: data.candidates.map(x => x.row),
+    };
+    // 已选位置若不在新候选里，也按“失配”处理（保持当前窗口、提示重选）
+    renderCandidates();
+    await recheckPicked();
+  } catch (err) {
+    showError(err.message);
+  }
+}
+async function recheckPicked() {
+  $("sample-warn").style.display = "none";
+  if (!pickedCandidate || !hasSampleObservation()) return;
+  try {
+    const data = await api("/api/sample/verify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sample: samplePayload(),
+        row: pickedCandidate.row,
+        col: pickedCandidate.col,
+      }),
+    });
+    if (!data.matches) warnPicked(data);
+  } catch (err) {
+    showError(err.message);
+  }
+}
+
+function warnPicked(verify) {
+  const why = !verify.fits
+    ? "样片已不再整块落在布内"
+    : `有 ${verify.mismatches.length} 个可辨格与当前布面不符` +
+      verify.mismatches.slice(0, 4).map(m =>
+        `（${m.r}, ${m.c}）要 ${m.expected} 实为 ${m.actual}`).join("、");
+  $("sample-warn").style.display = "";
+  $("sample-warn").innerHTML =
+    `已选位置 <code>(${pickedCandidate.row}, ${pickedCandidate.col})</code> 失配：${why}。` +
+    `请留在当前窗口，重新选择候选（或修改样片后重查）。`;
+}
+
+async function afterFabricChange() {
+  // 翻格或撤改后：查过候选就重查（重查会顺带复查已选位置，
+  // 失配则留在当前窗口并提示重选）。
+  if (!sampleSearched) return;
+  await findSample();
+}
+
+$("sample-find").addEventListener("click", findSample);
 </script>
 </body>
 </html>

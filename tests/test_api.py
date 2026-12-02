@@ -121,6 +121,98 @@ class ApiTests(unittest.TestCase):
         resp = self.client.post("/api/cell/flip", json={"r": 16, "c": 0})
         self.assertEqual(resp.status_code, 400)
 
+    def test_sample_find_and_verify_flow(self):
+        self.create(pattern=[[1]], rep_h=16, rep_w=16, max_float=4)
+        # 样片 2 纬 × 1 经、带 ?：列 0 全为 1，处处成立
+        sample = [[1], ["?"]]
+        resp = self.client.post("/api/sample/find", json={
+            "sample": sample, "col": 0, "start_row": 0, "limit": 20,
+        })
+        self.assertEqual(resp.status_code, 200, resp.data)
+        data = resp.get_json()
+        self.assertEqual(data["total"], 15)
+        self.assertEqual(data["col"], 0)
+        self.assertEqual([c["row"] for c in data["candidates"]], list(range(0, 15)))
+        self.assertEqual(data["candidates"][0]["corner"], [0, 0])
+
+        # 起点受限：从第 10 纬起查
+        resp = self.client.post("/api/sample/find", json={
+            "sample": sample, "col": 0, "start_row": 10, "limit": 20,
+        })
+        data = resp.get_json()
+        self.assertEqual(data["total"], 5)
+        self.assertEqual([c["row"] for c in data["candidates"]], [10, 11, 12, 13, 14])
+
+        # 翻转 (3,0) 后候选减少（起点 3 的首行本应为 1），已选位置 (3,0) 失配
+        self.client.post("/api/cell/flip", json={"r": 3, "c": 0})
+        resp = self.client.post("/api/sample/find", json={
+            "sample": sample, "col": 0, "start_row": 0, "limit": 20,
+        })
+        data = resp.get_json()
+        self.assertEqual(data["total"], 14)
+        self.assertNotIn(3, [c["row"] for c in data["candidates"]])
+
+        resp = self.client.post("/api/sample/verify", json={
+            "sample": sample, "row": 3, "col": 0,
+        })
+        verify = resp.get_json()
+        self.assertFalse(verify["matches"])
+        self.assertIn({"r": 3, "c": 0, "expected": 1, "actual": 0},
+                      verify["mismatches"])
+
+        # 撤销后恢复：候选回到 15，已选位置重新成立
+        self.client.post("/api/cell/revert", json={"r": 3, "c": 0})
+        data = self.client.post("/api/sample/find", json={
+            "sample": sample, "col": 0, "start_row": 0, "limit": 20,
+        }).get_json()
+        self.assertEqual(data["total"], 15)
+        verify = self.client.post("/api/sample/verify", json={
+            "sample": sample, "row": 3, "col": 0,
+        }).get_json()
+        self.assertTrue(verify["matches"])
+        self.assertEqual(verify["mismatches"], [])
+
+    def test_sample_endpoint_validation(self):
+        self.create(pattern=[[1]], rep_h=16, rep_w=16, max_float=4)
+        # 缺 sample
+        resp = self.client.post("/api/sample/find", json={"col": 0})
+        self.assertEqual(resp.status_code, 400)
+        # 样片超过 12 纬
+        resp = self.client.post("/api/sample/find", json={
+            "sample": [[1] for _ in range(13)], "col": 0,
+        })
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("12", resp.get_json()["error"])
+        # 样片超过 6 经
+        resp = self.client.post("/api/sample/find", json={
+            "sample": [[1] * 7], "col": 0,
+        })
+        self.assertEqual(resp.status_code, 400)
+        # 非法格值
+        resp = self.client.post("/api/sample/find", json={
+            "sample": [["x"]], "col": 0,
+        })
+        self.assertEqual(resp.status_code, 400)
+        # 样片放不进布内（列号越界）
+        resp = self.client.post("/api/sample/find", json={
+            "sample": [[1, 1, 1]], "col": 14,
+        })
+        self.assertEqual(resp.status_code, 400)
+        # 起始纬号越界
+        resp = self.client.post("/api/sample/find", json={
+            "sample": [[1], [1]], "col": 0, "start_row": 15,
+        })
+        self.assertEqual(resp.status_code, 400)
+        # 非整数参数
+        resp = self.client.post("/api/sample/find", json={
+            "sample": [[1]], "col": "0",
+        })
+        self.assertEqual(resp.status_code, 400)
+        # 未建布面时查样片报错
+        fresh = create_app().test_client()
+        resp = fresh.post("/api/sample/find", json={"sample": [[1]], "col": 0})
+        self.assertEqual(resp.status_code, 400)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

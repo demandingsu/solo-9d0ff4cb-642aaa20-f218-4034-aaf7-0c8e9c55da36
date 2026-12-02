@@ -4,7 +4,28 @@ from threading import Lock
 
 from flask import Flask, jsonify, render_template, request
 
-from .fabric import MAX_VIEW, Fabric, FabricError
+from .fabric import (
+    MAX_SAMPLE_COLS,
+    MAX_SAMPLE_ROWS,
+    MAX_SEARCH_LIMIT,
+    MAX_VIEW,
+    Fabric,
+    FabricError,
+)
+
+_MISSING = object()
+
+
+def _int_arg(data, name, default=_MISSING):
+    """从 JSON 中取整数字段；缺省时用 default，未给默认值则报参数错误。"""
+    v = data.get(name)
+    if v is None:
+        if default is _MISSING:
+            raise FabricError(f"缺少参数 {name}")
+        return default
+    if isinstance(v, bool) or not isinstance(v, int):
+        raise FabricError(f"{name} 必须是整数")
+    return v
 
 
 def create_app():
@@ -56,7 +77,13 @@ def create_app():
     # ------------------------------------------------------------------ #
     @app.get("/")
     def index():
-        return render_template("index.html", max_view=MAX_VIEW)
+        return render_template(
+            "index.html",
+            max_view=MAX_VIEW,
+            max_sample_rows=MAX_SAMPLE_ROWS,
+            max_sample_cols=MAX_SAMPLE_COLS,
+            max_search_limit=MAX_SEARCH_LIMIT,
+        )
 
     # ------------------------------------------------------------------ #
     # API
@@ -80,6 +107,67 @@ def create_app():
         with lock:
             fabric = require_fabric()
             return jsonify({"ok": True, "fabric": fabric.snapshot()})
+
+    @app.post("/api/sample/find")
+    def sample_find():
+        """按样片在试织稿上找候选位置。
+
+        ``{sample, col, start_row, limit}``：``col`` 是样片最左一根经线的列号，
+        ``start_row`` 是起始纬号的查找范围下端，``limit`` 取纬号最小的前几个
+        （默认 20，最多 ``MAX_SEARCH_LIMIT``）。返回候选总数和每个候选的
+        左上角坐标 ``(row, col)``。
+        """
+        data = request.get_json(force=True, silent=True) or {}
+        if "sample" not in data:
+            raise FabricError("缺少参数 sample")
+        with lock:
+            fabric = require_fabric()
+            col = _int_arg(data, "col")
+            start_row = _int_arg(data, "start_row", 0)
+            limit = _int_arg(data, "limit", 20)
+            total, rows = fabric.find_sample(
+                data["sample"], col, start_row, limit
+            )
+            return jsonify({
+                "ok": True,
+                "total": total,
+                "limit": limit,
+                "col": col,
+                "candidates": [
+                    {"row": r, "col": col, "corner": [r, col]} for r in rows
+                ],
+            })
+
+    @app.post("/api/sample/verify")
+    def sample_verify():
+        """核对样片在指定左上角是否仍然成立（供翻格/撤改后复查已选位置）。"""
+        data = request.get_json(force=True, silent=True) or {}
+        if "sample" not in data:
+            raise FabricError("缺少参数 sample")
+        with lock:
+            fabric = require_fabric()
+            r0 = _int_arg(data, "row")
+            c0 = _int_arg(data, "col")
+            parsed = fabric.parse_sample(data["sample"])
+            fits = fabric.sample_fits(r0, c0, parsed)
+            ok = fits and fabric.sample_matches(r0, c0, parsed)
+            mismatches = []
+            if fits:
+                actual = fabric.sample_col_values(r0, c0, parsed)
+                for i, srow in enumerate(parsed):
+                    for j, want in enumerate(srow):
+                        if want is not None and actual[i][j] != want:
+                            mismatches.append({
+                                "r": r0 + i, "c": c0 + j,
+                                "expected": want, "actual": actual[i][j],
+                            })
+            return jsonify({
+                "ok": True,
+                "matches": ok,
+                "fits": fits,
+                "corner": [r0, c0],
+                "mismatches": mismatches,
+            })
 
     @app.get("/api/view")
     def view():
